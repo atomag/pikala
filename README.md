@@ -1,6 +1,6 @@
 # Pikala: Opensouce implementation of Skala
 
-Pikala is a practical, physics‑aware upgrade of a Skala XC pipeline. It adds a deterministic SCF builder, stable pretraining with Δ‑learning and a Linear‑MoE, inference optimized for both CPU and GPU.
+Pikala is a practical, physics‑aware upgrade of a Skala XC pipeline. It adds many optimizations.
 
 Pikala achieved accuracy exceed B3LYP. (trained on 49k samples, Not only MSR-ACC, im obtaining the data publishing licence.)
 
@@ -11,7 +11,7 @@ See the detailed notes in `doc/` for more.
 ## Midifications
 - B3LYP/def2-TZVP + gCP + D4. Smaller basis, same accuracy (hopefully)
 - Δ‑learning.
-- Mixture of Linear Experts, faster training, faster inference.
+- Mixture of Linear Experts, faster training and inference.
 
 ## Quickstart
 
