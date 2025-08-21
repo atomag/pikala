@@ -622,7 +622,7 @@ class SkalaModel(nn.Module):
 
         Accumulates Hs over micro-grid slices so memory stays near O(micro_grids).
         """
-        from torch.utils.checkpoint import checkpoint
+        from torch.utils.checkpoint import checkpoint as _ckpt
 
         cfg = self.cfg
         device = grid_coords.device
@@ -680,7 +680,22 @@ class SkalaModel(nn.Module):
                 grid_coords[sl],
                 grid_weights[sl],
             )
-            dHs = checkpoint(slice_contrib, *args) if use_checkpoint else slice_contrib(*args)
+            # Only use checkpoint if enabled and there is something to backprop through inputs.
+            if use_checkpoint:
+                any_req = False
+                for a in args:
+                    try:
+                        if isinstance(a, torch.Tensor) and a.requires_grad:
+                            any_req = True
+                            break
+                    except Exception:
+                        pass
+                if any_req:
+                    dHs = _ckpt(slice_contrib, *args, use_reentrant=False)
+                else:
+                    dHs = slice_contrib(*args)
+            else:
+                dHs = slice_contrib(*args)
             for l in range(len(Hs)):
                 Hs[l] = Hs[l] + dHs[l]
             i = j

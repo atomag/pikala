@@ -196,6 +196,43 @@ def compute_E_xc_subset_idx(
     return (e_xc_idx.to(torch.float64) * weights.index_select(0, idx).to(torch.float64)).sum(dtype=torch.float64)
 
 
+def compute_gate_body_subset_idx(
+    model: SkalaModel,
+    npz: dict,
+    device: torch.device,
+    idx: torch.Tensor,
+    micro_build: int = 200_000,
+) -> torch.Tensor:
+    """Return gate-body features (post head_norm/head_body) for selected grid indices.
+
+    Shape: (K, d_hid). Used for prototype-initialized gating.
+    """
+    dtype = next(model.parameters()).dtype
+    coords = torch.as_tensor(npz["coords"], dtype=dtype, device=device)
+    weights = torch.as_tensor(npz["weights"], dtype=dtype, device=device)
+    rho_u = torch.as_tensor(npz["rho_u"], dtype=dtype, device=device)
+    rho_d = torch.as_tensor(npz["rho_d"], dtype=dtype, device=device)
+    g_u = torch.as_tensor(npz["g_u"], dtype=dtype, device=device)
+    g_d = torch.as_tensor(npz["g_d"], dtype=dtype, device=device)
+    tau_u = torch.as_tensor(npz["tau_u"], dtype=dtype, device=device)
+    tau_d = torch.as_tensor(npz["tau_d"], dtype=dtype, device=device)
+    atoms = torch.as_tensor(npz["atoms"], dtype=dtype, device=device)
+    # Build Hs once, then upsample only on idx
+    Hs = model.build_coarse_Hs_streaming_ckpt(rho_u, rho_d, g_u, g_d, tau_u, tau_d, coords, atoms, weights, micro_grids=micro_build, use_checkpoint=False)
+    # Recompute local features on full grid to index
+    x_ud = model._build_local_features(rho_u, rho_d, g_u, g_d, tau_u, tau_d)
+    x_du = model._build_local_features(rho_d, rho_u, g_d, g_u, tau_d, tau_u)
+    h_ud = model.repr(x_ud)
+    h_du = model.repr(x_du)
+    h_local = 0.5 * (h_ud + h_du)
+    h_nonl_idx = model._upsample_subset(coords, atoms, Hs, idx)
+    h_local_idx = h_local.index_select(0, idx)
+    fused = torch.cat([h_local_idx, h_nonl_idx], dim=-1)
+    fused = model.head_norm(fused)
+    body = model.head_body(fused)
+    return body.detach()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.path.join("data", "msracc_s100_def2svp"))
@@ -234,6 +271,14 @@ def main():
     ap.add_argument("--calibrate-gate-bias", action="store_true", help="adjust gate biases after resume to match EMA p_target")
     ap.add_argument("--calib-mols", type=int, default=2, help="number of molecules to estimate gate usage for calibration")
     ap.add_argument("--calib-K", type=int, default=65536, help="subset K points per molecule for calibration")
+    # Prototype-initialized gating (k-means) at start of training
+    ap.add_argument("--gate-init-prototypes", action="store_true", help="initialize MoE gate from k-means prototypes at start (when not --resume)")
+    ap.add_argument("--gate-init-mols", type=int, default=8, help="number of molecules to draw features from for gate init")
+    ap.add_argument("--gate-init-K", type=int, default=65536, help="number of grid points per molecule for gate init")
+    ap.add_argument("--gate-init-iters", type=int, default=10, help="k-means iterations for gate init")
+    ap.add_argument("--gate-init-samples", type=int, default=200_000, help="target total number of feature samples for k-means (cap)")
+    ap.add_argument("--gate-init-seed", type=int, default=17, help="seed for k-means init")
+    ap.add_argument("--gate-init-alpha", type=float, default=1.0, help="scale factor α for gate weight = α·centroid")
     # Cache/status handling
     ap.add_argument('--skip-failed-cache', dest='skip_failed_cache', action='store_true', help='skip molecules marked failed in data/_status cache')
     ap.add_argument('--no-skip-failed-cache', dest='skip_failed_cache', action='store_false', help='do not skip failed cache entries')
@@ -253,6 +298,12 @@ def main():
         torch.cuda.set_device(local_rank)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed + rank)
+    # Shared run log file (once per process at start time)
+    from datetime import datetime, timezone
+    run_id = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+    logs_dir = Path(args.data) / "_logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    run_log_path = logs_dir / f"train_{run_id}.csv"
 
     # Data
     full = MsraS100Dataset(args.data, skip_failed_cache=args.skip_failed_cache, status_dir=args.status_dir)
@@ -293,6 +344,104 @@ def main():
         except Exception as e:
             if rank == 0:
                 print(f"[compile] disabled: {e}")
+
+    # Optional prototype-initialized gating (k-means) at start (not on resume)
+    def _maybe_gate_init_prototypes():
+        if args.moe_k <= 0 or not args.gate_init_prototypes or args.resume:
+            return
+        if rank == 0:
+            print(f"[gate-init] collecting ~{args.gate_init_samples} features from {args.gate_init_mols} mols...")
+        import random
+        rng = random.Random(args.gate_init_seed)
+        # Sample molecule indices from train set
+        mol_indices = list(range(len(train_ds)))
+        rng.shuffle(mol_indices)
+        mol_indices = mol_indices[: max(1, int(args.gate_init_mols))]
+        X_list = []
+        total = 0
+        for ii in mol_indices:
+            sys = train_ds[ii]
+            npz = dict(np.load(Path(args.data) / sys.shard))
+            G = npz["coords"].shape[0]
+            K = min(int(args.gate_init_K), int(G))
+            # sample K with p ∝ w
+            weights_t = torch.as_tensor(npz['weights'], dtype=next(model.parameters()).dtype, device=device)
+            p = (weights_t / weights_t.sum()).clamp_min(1e-12)
+            idx = torch.multinomial(p, K, replacement=False)
+            body = compute_gate_body_subset_idx(model, npz, device, idx, micro_build=args.micro_grids)
+            X_list.append(body.detach().to('cpu'))
+            total += body.shape[0]
+            if total >= int(args.gate_init_samples):
+                break
+        if not X_list:
+            return
+        import torch as _t
+        X = _t.cat(X_list, dim=0).float()  # (N,D) on CPU
+        N, D = X.shape
+        Kexp = int(args.moe_k)
+        # k-means init: sample K rows
+        perm = _t.randperm(N)[:Kexp]
+        C = X[perm].clone()
+        iters = max(1, int(args.gate_init_iters))
+        chunk = 10000
+        for it in range(iters):
+            # Assign
+            labels = _t.empty(N, dtype=_t.long)
+            for s0 in range(0, N, chunk):
+                s1 = min(N, s0 + chunk)
+                Xc = X[s0:s1]
+                # squared distances to centroids
+                d2 = ((Xc[:, None, :] - C[None, :, :]) ** 2).sum(dim=-1)
+                labels[s0:s1] = d2.argmin(dim=1)
+            # Recompute centroids
+            C_new = _t.zeros_like(C)
+            counts = _t.zeros(Kexp, dtype=_t.long)
+            for k in range(Kexp):
+                mask = (labels == k)
+                if mask.any():
+                    C_new[k] = X[mask].mean(dim=0)
+                    counts[k] = int(mask.sum())
+                else:
+                    # re-seed empty cluster
+                    ridx = _t.randint(0, N, (1,)).item()
+                    C_new[k] = X[ridx]
+                    counts[k] = 1
+            # Check movement
+            shift = (C_new - C).pow(2).sum().sqrt().item()
+            C = C_new
+            if rank == 0:
+                print(f"[gate-init] k-means iter {it+1}/{iters} shift={shift:.4f}")
+            if shift < 1e-4:
+                break
+        # Set gate weights/biases from centroids
+        alpha = float(args.gate_init_alpha)
+        Wg = (alpha * C).to(next(model.parameters()).dtype).to(device)  # (K,D)
+        bg = (-0.5 * alpha * (C.pow(2).sum(dim=1))).to(next(model.parameters()).dtype).to(device)  # (K,)
+        # Only rank 0 writes params, then broadcast
+        if rank == 0:
+            try:
+                if getattr(model, 'moe_x', None) is not None:
+                    model.moe_x.gate.weight.data.copy_(Wg)
+                    model.moe_x.gate.bias.data.copy_(bg)
+                if getattr(model, 'moe_c', None) is not None:
+                    model.moe_c.gate.weight.data.copy_(Wg)
+                    model.moe_c.gate.bias.data.copy_(bg)
+                print("[gate-init] gate weights/biases initialized from prototypes")
+            except Exception as e:
+                print(f"[gate-init] skipped param copy: {e}")
+        # Broadcast to all ranks
+        if world > 1:
+            for g in (getattr(getattr(model,'moe_x',None),'gate',None), getattr(getattr(model,'moe_c',None),'gate',None)):
+                if g is None:
+                    continue
+                try:
+                    _w = g.weight.data
+                    _b = g.bias.data
+                    dist.broadcast(_w, src=0)
+                    dist.broadcast(_b, src=0)
+                except Exception:
+                    pass
+    _maybe_gate_init_prototypes()
     try:
         from torch.optim.swa_utils import AveragedModel
         ema = AveragedModel(model, avg_fn=lambda a, p, n: 0.999 * a + 0.001 * p)
@@ -367,7 +516,7 @@ def main():
         gate_stats_sum = {k: 0.0 for k in (['perplex_x','maxp_x','perplex_c','maxp_c'])}
         gate_stats_cnt = 0
 
-        nonlocal global_step, ema_gate_x, ema_gate_c, replay
+        nonlocal global_step, ema_gate_x, ema_gate_c, replay, run_log_path
         
         # Simple replay buffer (ring)
         class _Replay:
@@ -406,6 +555,8 @@ def main():
                         npz = dict(np.load(shard_path))
                 except Exception:
                     pass
+            # current LR for logging (set in train_mode block below)
+            cur_lr = 0.0
             with torch.amp.autocast('cuda', enabled=args.amp):
                 E_xc = None
                 used_idx = None
@@ -485,6 +636,7 @@ def main():
                 lr_val = lr_for_step(global_step)
                 for g in opt.param_groups:
                     g['lr'] = lr_val
+                cur_lr = float(lr_val)
                 scaler.scale(loss).backward()
                 if (step + 1) % args.grad_accum == 0:
                     scaler.unscale_(opt)
@@ -504,6 +656,39 @@ def main():
             sum_loss += loss.detach()
             sum_mae += torch.abs(E_pred - E_tgt).detach()
             count += torch.ones((), device=device)
+            # Per-sample step log to a shared run CSV (Polars; falls back to plain CSV)
+            try:
+                # run_log_path is created at start of main; include shard and rank columns
+                log_path = run_log_path
+                try:
+                    import polars as pl
+                    df = pl.DataFrame({
+                        'epoch': [int(epoch_idx)],
+                        'step': [int(step)],
+                        'global_step': [int(global_step)],
+                        'rank': [int(rank)],
+                        'shard': [str(sys.shard)],
+                        'lr': [float(cur_lr)],
+                        'loss': [float(loss.detach().cpu().item())],
+                        'mae_eh': [float(torch.abs(E_pred - E_tgt).detach().cpu().item())],
+                    })
+                    # Avoid duplicate headers in DDP: only rank 0 writes header on first write
+                    include_header = (not log_path.exists() or log_path.stat().st_size == 0) and (rank == 0)
+                    with open(log_path, 'a') as f:
+                        df.write_csv(f, include_header=include_header)
+                except Exception:
+                    # Fallback: plain CSV append
+                    header = "epoch,step,global_step,rank,shard,lr,loss,mae_eh\n"
+                    line = f"{epoch_idx},{step},{int(global_step)},{rank},{sys.shard},{cur_lr:.6e},{float(loss.detach().cpu().item()):.6e},{float(torch.abs(E_pred - E_tgt).detach().cpu().item()):.6e}\n"
+                    if (not log_path.exists() or log_path.stat().st_size == 0) and rank == 0:
+                        with open(log_path, 'a') as f:
+                            f.write(header)
+                            f.write(line)
+                    else:
+                        with open(log_path, 'a') as f:
+                            f.write(line)
+            except Exception:
+                pass
             if (args.subset_K > 0 or args.subset_frac > 0.0) and used_idx is not None:
                 try:
                     replay.push((sys.shard, used_idx.detach().cpu().to(torch.int64).numpy()))
@@ -563,7 +748,34 @@ def main():
         ck = _find_ckpt_for_resume()
         if ck:
             try:
-                ckpt = torch.load(ck, map_location=device)
+                # PyTorch 2.6 defaults to weights_only=True and a strict safe unpickler.
+                # Older checkpoints may contain NumPy objects (e.g., numpy arrays in gate state),
+                # so we first try a strict load, then allowlist NumPy reconstruct, then fall back
+                # to weights_only=False for trusted local checkpoints.
+                ckpt = None
+                try:
+                    ckpt = torch.load(ck, map_location=device)
+                except Exception as e_strict:
+                    # Try allowlisting NumPy reconstruct
+                    try:
+                        import numpy as _np
+                        try:
+                            from torch import serialization as _ser
+                        except Exception:
+                            _ser = torch.serialization
+                        try:
+                            _ser.add_safe_globals([_np.core.multiarray._reconstruct])
+                        except Exception:
+                            pass
+                        ckpt = torch.load(ck, map_location=device)
+                        if rank == 0:
+                            print(f"[resume] loaded with safe_globals allowlist: {ck}")
+                    except Exception as e_allow:
+                        # Final fallback: trust local file and allow full unpickling
+                        ckpt = torch.load(ck, map_location=device, weights_only=False)
+                        if rank == 0:
+                            print(f"[resume] loaded with weights_only=False (trusted): {ck}")
+                # At this point ckpt should be loaded
                 model.load_state_dict(ckpt.get("model", ckpt))
                 if "opt" in ckpt:
                     try:
@@ -689,9 +901,10 @@ def main():
             )
             gate_state = {}
             try:
+                # Save EMA targets as Torch tensors (not NumPy) to keep torch.load weights_only-safe.
                 gate_state = {
-                    "p_target_x": (ema_gate_x.detach().cpu().numpy() if ema_gate_x is not None else None),
-                    "p_target_c": (ema_gate_c.detach().cpu().numpy() if ema_gate_c is not None else None),
+                    "p_target_x": (ema_gate_x.detach().cpu() if ema_gate_x is not None else None),
+                    "p_target_c": (ema_gate_c.detach().cpu() if ema_gate_c is not None else None),
                     "tau": float(getattr(getattr(model,'moe_x',None),'temp', getattr(args,'moe_temp_end',0.0))),
                     "noise": float(getattr(model,'_moe_logit_noise_std', 0.0)),
                 }
